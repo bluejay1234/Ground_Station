@@ -1,4 +1,6 @@
 influxdb-client
 Pillow
 numpy
-
+opencv-python
+Flask
+cloudflared
