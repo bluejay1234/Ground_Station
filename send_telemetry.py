@@ -8,17 +8,16 @@ import base64
 from PIL import Image
 from influxdb_client import InfluxDBClient, Point, WritePrecision
 from influxdb_client.client.write_api import SYNCHRONOUS
-from api_token import API_TOKEN
-
+from secret import API_TOKEN, ORG, BUCKET, URL
 
 
 def main():
 
     # Configuration (Use the details from your InfluxDB setup)
     token = API_TOKEN
-    org = "b222f5ecfa84e28f"
-    bucket = "Senior_Design_Bucket"
-    url = "https://us-east-1-1.aws.cloud2.influxdata.com"
+    org = ORG
+    bucket = BUCKET
+    url = URL
 
     client = InfluxDBClient(url=url, token=token, org=org)
     write_api = client.write_api(write_options=SYNCHRONOUS)

@@ -1,9 +1,6 @@
 import cv2
 from flask import Flask, Response
 
-# TODO: http://localhost:8080/stream.mjpeg 
-# This ^^^ is the link where we can see the images streamed
-# cloudflared tunnel --url http://localhost:8080/stream.mjpeg 
 
 
 
