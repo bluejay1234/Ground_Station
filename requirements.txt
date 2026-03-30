@@ -1,6 +1,10 @@
 influxdb-client
 Pillow
 numpy
-opencv-python
 Flask
 cloudflared
+requests
+torch
+torchvision
+ultralytics
+git+https://github.com/facebookresearch/sam2.git

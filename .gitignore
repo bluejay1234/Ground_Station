@@ -1,2 +1,4 @@
-private_notes.txt
-secret.py
+.venv/
+__pycache__/
+models/
+configs/
