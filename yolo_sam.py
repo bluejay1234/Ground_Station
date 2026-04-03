@@ -1,5 +1,9 @@
 """Duckie Drone live viewer using YOLOv8 + SAM2 video prediction.
 
+Ground-station role: low-latency live feed from the Pi, YOLO (e.g. SFT weights via
+--yolo-model), optional SAM2 masks. Telemetry to InfluxDB/Grafana is separate
+(e.g. send_telemetry.py).
+
 Pipeline:
 1. Pull MJPEG frames from the Raspberry Pi camera stream.
 2. Run YOLOv8 with Ultralytics to find an initial target box.
@@ -12,6 +16,7 @@ from __future__ import annotations
 import argparse
 import io
 import logging
+from contextlib import nullcontext
 import tempfile
 import threading
 import time
@@ -38,7 +43,6 @@ try:
     from sam2.build_sam import build_sam2_video_predictor
 except ImportError:  # pragma: no cover - handled at runtime
     build_sam2_video_predictor = None
-
 
 DEFAULT_SOURCE_URL = (
     "http://amelia.local:8080/stream?"
@@ -68,7 +72,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-class", default="person", help="Class to track and highlight in green.")
     parser.add_argument("--max-detections", type=int, default=10, help="Maximum detections per frame.")
 
-    parser.add_argument("--yolo-model", default="models/yolov8n.pt", help="Ultralytics YOLOv8 model path.")
+    parser.add_argument(
+        "--yolo-model",
+        default="models/yolov8n.pt",
+        help="Ultralytics weights (.pt), e.g. aerial SFT export — training used high res; inference imgsz is separate.",
+    )
+    parser.add_argument(
+        "--yolo-imgsz",
+        type=int,
+        default=640,
+        help="YOLO inference image size (smaller = faster, e.g. 416 or 320).",
+    )
+    parser.add_argument(
+        "--yolo-half",
+        action="store_true",
+        help="Use FP16 on CUDA for faster YOLO inference.",
+    )
     parser.add_argument(
         "--sam2-config",
         default=DEFAULT_SAM2_CONFIG,
@@ -126,21 +145,37 @@ class MJPEGStreamClient:
 
 
 class YoloV8Detector:
-    def __init__(self, model_path: str, confidence_threshold: float, max_detections: int) -> None:
+    def __init__(
+        self,
+        model_path: str,
+        confidence_threshold: float,
+        max_detections: int,
+        *,
+        imgsz: int = 640,
+        half: bool = False,
+    ) -> None:
         if UltralyticsYOLO is None:
             raise ImportError("ultralytics is not installed. Install it to run YOLOv8 inference.")
         self.model = UltralyticsYOLO(model_path)
         self.confidence_threshold = confidence_threshold
         self.max_detections = max_detections
+        self.imgsz = imgsz
+        self.half = bool(half and torch is not None and torch.cuda.is_available())
+        self.device = 0 if torch is not None and torch.cuda.is_available() else "cpu"
 
     def predict(self, image: Image.Image) -> List[Detection]:
         frame = np.asarray(image)
-        result = self.model.predict(
-            source=frame,
-            conf=self.confidence_threshold,
-            max_det=self.max_detections,
-            verbose=False,
-        )[0]
+        infer_ctx = torch.inference_mode() if torch is not None else nullcontext()
+        with infer_ctx:
+            result = self.model.predict(
+                source=frame,
+                conf=self.confidence_threshold,
+                max_det=self.max_detections,
+                imgsz=self.imgsz,
+                half=self.half,
+                device=self.device,
+                verbose=False,
+            )[0]
 
         detections: List[Detection] = []
         for box in result.boxes:
@@ -234,34 +269,36 @@ class Sam2VideoRefiner:
         assert self.seed_frame_idx is not None
         assert self.seed_detection is not None
 
-        with tempfile.TemporaryDirectory(prefix="sam2_frames_") as temp_dir:
-            for idx, frame in enumerate(self.history):
-                frame.save(Path(temp_dir) / f"{idx:05d}.jpg", format="JPEG", quality=95)
+        infer_ctx = torch.inference_mode() if torch is not None else nullcontext()
+        with infer_ctx:
+            with tempfile.TemporaryDirectory(prefix="sam2_frames_") as temp_dir:
+                for idx, frame in enumerate(self.history):
+                    frame.save(Path(temp_dir) / f"{idx:05d}.jpg", format="JPEG", quality=85)
 
-            state = self.predictor.init_state(temp_dir)
-            self.predictor.add_new_points_or_box(
-                state,
-                frame_idx=self.seed_frame_idx,
-                obj_id=self.object_id,
-                box=np.array(self.seed_detection.bbox, dtype=np.float32),
-            )
+                state = self.predictor.init_state(temp_dir)
+                self.predictor.add_new_points_or_box(
+                    state,
+                    frame_idx=self.seed_frame_idx,
+                    obj_id=self.object_id,
+                    box=np.array(self.seed_detection.bbox, dtype=np.float32),
+                )
 
-            latest_frame_idx = len(self.history) - 1
-            latest_mask: Optional[np.ndarray] = None
-            for frame_idx, obj_ids, masks in self.predictor.propagate_in_video(
-                state,
-                start_frame_idx=self.seed_frame_idx,
-            ):
-                if frame_idx != latest_frame_idx:
-                    continue
-                if len(obj_ids) == 0:
-                    continue
-                mask_tensor = masks[0]
-                latest_mask = (mask_tensor > 0).detach().cpu().numpy().squeeze()
-                break
+                latest_frame_idx = len(self.history) - 1
+                latest_mask: Optional[np.ndarray] = None
+                for frame_idx, obj_ids, masks in self.predictor.propagate_in_video(
+                    state,
+                    start_frame_idx=self.seed_frame_idx,
+                ):
+                    if frame_idx != latest_frame_idx:
+                        continue
+                    if len(obj_ids) == 0:
+                        continue
+                    mask_tensor = masks[0]
+                    latest_mask = (mask_tensor > 0).detach().cpu().numpy().squeeze()
+                    break
 
-            self.predictor.reset_state(state)
-            return latest_mask
+                self.predictor.reset_state(state)
+                return latest_mask
 
     def _merge_tracked_mask(
         self,
@@ -329,6 +366,12 @@ def encode_jpeg(image: Image.Image, quality: int) -> bytes:
 
 
 class StreamProcessor:
+    """Decodes the upstream MJPEG on one thread and runs YOLO/SAM2 on another.
+
+    The viewer stream stays near real time: each new camera frame is drawn with the
+    most recent finished detections instead of waiting behind a slow inference step.
+    """
+
     def __init__(
         self,
         *,
@@ -347,43 +390,64 @@ class StreamProcessor:
         self.inference_interval = 0.0 if inference_fps <= 0 else 1.0 / inference_fps
         self.source_interval = 0.0 if source_fps <= 0 else 1.0 / source_fps
         self.target_class = target_class
-        self._frame_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._latest_rgb: Optional[Image.Image] = None
         self._latest_jpeg: Optional[bytes] = None
         self._latest_detections: List[Detection] = []
         self._stop_event = threading.Event()
 
     def start(self) -> None:
         threading.Thread(target=self._run_capture_loop, name="capture-loop", daemon=True).start()
+        threading.Thread(target=self._run_inference_loop, name="inference-loop", daemon=True).start()
 
     def mjpeg_generator(self) -> Iterable[bytes]:
         while not self._stop_event.is_set():
             frame = self.get_latest_jpeg()
             if frame is None:
-                time.sleep(0.05)
+                time.sleep(0.02)
                 continue
             yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
 
     def get_latest_jpeg(self) -> Optional[bytes]:
-        with self._frame_lock:
+        with self._state_lock:
             return self._latest_jpeg
 
-    def _run_capture_loop(self) -> None:
+    def _run_inference_loop(self) -> None:
         last_inference_at = 0.0
+        while not self._stop_event.is_set():
+            now = time.time()
+            if self.inference_interval > 0 and now - last_inference_at < self.inference_interval:
+                time.sleep(min(0.02, self.inference_interval - (now - last_inference_at)))
+                continue
+
+            with self._state_lock:
+                image = self._latest_rgb
+                image_copy = image.copy() if image is not None else None
+            if image_copy is None:
+                time.sleep(0.02)
+                continue
+
+            last_inference_at = time.time()
+            try:
+                detections = self.detector.predict(image_copy)
+                if self.sam2_refiner is not None:
+                    detections = self.sam2_refiner.refine(image_copy, detections)
+                with self._state_lock:
+                    self._latest_detections = detections
+            except Exception:
+                logging.exception("Inference failed; keeping previous detections.")
+
+    def _run_capture_loop(self) -> None:
         for image in self.stream_client.frames():
             if self._stop_event.is_set():
                 break
 
-            now = time.time()
-            detections = self._latest_detections
-            if now - last_inference_at >= self.inference_interval:
-                detections = self.detector.predict(image)
-                if self.sam2_refiner is not None:
-                    detections = self.sam2_refiner.refine(image, detections)
-                self._latest_detections = detections
-                last_inference_at = now
+            with self._state_lock:
+                self._latest_rgb = image
+                detections = list(self._latest_detections)
 
             annotated = draw_detections(image, detections, self.target_class)
-            with self._frame_lock:
+            with self._state_lock:
                 self._latest_jpeg = encode_jpeg(annotated, self.jpeg_quality)
 
             if self.source_interval:
@@ -441,6 +505,8 @@ def main() -> None:
         model_path=args.yolo_model,
         confidence_threshold=args.confidence_threshold,
         max_detections=args.max_detections,
+        imgsz=args.yolo_imgsz,
+        half=args.yolo_half,
     )
     sam2_refiner = build_sam2_refiner(args)
 
